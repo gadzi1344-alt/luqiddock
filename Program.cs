@@ -48,13 +48,14 @@ interface IImageList
 
 class Dock
 {
-    const int H = 66, ICON = 48, CELL = 56;
+    const int ICON = 42, CELL = 50, H = 60, MARGIN = 6;
+    const double R = 22, GAIN = 0.62, RAD = 118, SIDE = 50;
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     static readonly HashSet<string> SkipCls = new() { "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd" };
 
     readonly Window glass, ui;
     readonly StackPanel row;
-    readonly Border bar;
+    readonly Border bar, ring;
     readonly DispatcherTimer timer;
     readonly System.Windows.Forms.NotifyIcon tray;
     readonly Dictionary<string, ImageSource> cache = new();
@@ -66,6 +67,11 @@ class Dock
     int sw, sh;
     uint barState;
     bool reserved, done;
+    readonly Stopwatch clock = Stopwatch.StartNew();
+    readonly string flag = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LiquidDock", "reserve.flag");
+    double[] k = new double[0];
+    double last, mx = double.NaN, tx, curW, tgtW, appliedW = -1;
+    bool hover, rendering;
 
     public Dock()
     {
@@ -76,22 +82,27 @@ class Dock
             Topmost = true, ShowActivated = false, Background = Brushes.Transparent, Width = 300, Height = H,
             Content = new Border
             {
-                CornerRadius = new CornerRadius(26), BorderThickness = new Thickness(1.2),
-                BorderBrush = new LinearGradientBrush(Color.FromArgb(170, 255, 255, 255), Color.FromArgb(30, 255, 255, 255), 90),
-                Background = new LinearGradientBrush(Color.FromArgb(70, 255, 255, 255), Color.FromArgb(10, 255, 255, 255), 90)
+                Background = new LinearGradientBrush(Color.FromArgb(80, 255, 255, 255), Color.FromArgb(14, 255, 255, 255), 90)
             }
         };
-        row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        bar = new Border { Height = H, Padding = new Thickness(10, 0, 10, 0), VerticalAlignment = VerticalAlignment.Bottom, HorizontalAlignment = HorizontalAlignment.Center, Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)), Child = row };
+        row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+        bar = new Border { Height = H, Margin = new Thickness(0, 0, 0, 2), VerticalAlignment = VerticalAlignment.Bottom, HorizontalAlignment = HorizontalAlignment.Center, Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)), Child = row };
+        ring = new Border
+        {
+            Height = H + 2, Margin = new Thickness(0, 0, 0, 1), VerticalAlignment = VerticalAlignment.Bottom, HorizontalAlignment = HorizontalAlignment.Center,
+            CornerRadius = new CornerRadius(R + 1), BorderThickness = new Thickness(2), IsHitTestVisible = false,
+            BorderBrush = new LinearGradientBrush(new GradientStopCollection {
+                new GradientStop(Color.FromArgb(175, 255, 255, 255), 0), new GradientStop(Color.FromArgb(55, 255, 255, 255), 0.5), new GradientStop(Color.FromArgb(100, 255, 255, 255), 1) }, 90)
+        };
         var root = new Grid { AllowDrop = true };
-        root.Children.Add(bar);
+        root.Children.Add(bar); root.Children.Add(ring);
         ui = new Window
         {
             WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, AllowsTransparency = true, Background = Brushes.Transparent,
             ShowInTaskbar = false, Topmost = true, ShowActivated = false, Width = 300, Height = 130, Content = root
         };
-        root.MouseMove += Magnify;
-        root.MouseLeave += (_, _) => { foreach (Grid g in row.Children) Scale(g, 1, true); };
+        root.MouseMove += (_, e) => { tx = e.GetPosition(row).X; hover = true; Kick(); };
+        root.MouseLeave += (_, _) => { hover = false; mx = double.NaN; Kick(); };
         root.Drop += OnDrop;
 
         var menu = new ContextMenu();
@@ -99,7 +110,13 @@ class Dock
         auto.Click += (_, _) => Auto = auto.IsChecked;
         var quit = new MenuItem { Header = "Выход (вернуть панель Windows)" };
         quit.Click += (_, _) => Quit();
-        menu.Items.Add(auto); menu.Items.Add(quit);
+        var res = new MenuItem { Header = "Резервировать место под док", IsCheckable = true, IsChecked = File.Exists(flag) };
+        res.Click += (_, _) =>
+        {
+            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(flag));
+            if (res.IsChecked) { File.WriteAllText(flag, "1"); Reserve(); } else { File.Delete(flag); Unreserve(); }
+        };
+        menu.Items.Add(auto); menu.Items.Add(res); menu.Items.Add(quit);
         root.ContextMenu = menu;
 
         glass.Show(); ui.Show();
@@ -119,7 +136,7 @@ class Dock
         HideBars();
 
         Refresh(true);
-        Reserve();
+        if (File.Exists(flag)) Reserve();
 
         tray = new System.Windows.Forms.NotifyIcon { Icon = System.Drawing.SystemIcons.Application, Visible = true, Text = "LiquidDock" };
         var cm = new System.Windows.Forms.ContextMenuStrip();
@@ -186,11 +203,18 @@ class Dock
     {
         var d = new N.ABD { cb = Marshal.SizeOf<N.ABD>(), hWnd = gh, edge = 3 };
         if (!reserved) { N.SHAppBarMessage(0, ref d); reserved = true; }
-        int hh = (int)((H + 20) * dpi);
+        int hh = (int)((H + MARGIN + 4) * dpi);
         d.rc = new N.RECT { l = 0, t = sh - hh, r = sw, b = sh };
         N.SHAppBarMessage(2, ref d);
         d.rc.t = d.rc.b - hh;
         N.SHAppBarMessage(3, ref d);
+    }
+
+    void Unreserve()
+    {
+        if (!reserved) return;
+        var d = new N.ABD { cb = Marshal.SizeOf<N.ABD>(), hWnd = gh };
+        N.SHAppBarMessage(1, ref d); reserved = false;
     }
 
     public void Cleanup()
@@ -266,12 +290,64 @@ class Dock
     {
         row.Children.Clear();
         foreach (var it in items) row.Children.Add(Cell(it));
-        bar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        double w = bar.DesiredSize.Width, top = sh / dpi - 10 - H, left = (sw / dpi - w) / 2;
+        k = Enumerable.Repeat(1.0, items.Count).ToArray();
+        tgtW = items.Count * CELL + 28;
+        if (curW == 0) { curW = tgtW; ApplyWidth(); } else Kick();
+    }
+
+    void ApplyWidth()
+    {
+        double w = curW; appliedW = w;
+        double left = (sw / dpi - w) / 2, top = sh / dpi - MARGIN - H;
         glass.Left = left; glass.Top = top; glass.Width = w; glass.Height = H;
-        ui.Left = left - 30; ui.Width = w + 60; ui.Height = 130; ui.Top = top + H - 130;
-        var rg = N.CreateRoundRectRgn(0, 0, (int)(w * dpi) + 1, (int)(H * dpi) + 1, (int)(52 * dpi), (int)(52 * dpi));
+        ui.Left = left - SIDE; ui.Width = w + 2 * SIDE; ui.Height = 130; ui.Top = top + H + 2 - 130;
+        bar.Width = w; ring.Width = w + 2;
+        var rg = N.CreateRoundRectRgn(0, 0, (int)Math.Round(w * dpi), (int)Math.Round(H * dpi), (int)(2 * R * dpi), (int)(2 * R * dpi));
         N.SetWindowRgn(gh, rg, true);
+    }
+
+    void Kick()
+    {
+        if (rendering) return;
+        rendering = true; last = clock.Elapsed.TotalSeconds;
+        CompositionTarget.Rendering += Frame;
+    }
+
+    void Frame(object s, EventArgs e)
+    {
+        double now = clock.Elapsed.TotalSeconds, dt = Math.Min(0.05, now - last);
+        last = now;
+        if (dt <= 0) return;
+        bool busy = false;
+        if (Math.Abs(tgtW - curW) > 0.3) { curW += (tgtW - curW) * (1 - Math.Exp(-dt * 14)); busy = true; } else curW = tgtW;
+        if (Math.Abs(curW - appliedW) > 0.01) ApplyWidth();
+        int n = row.Children.Count;
+        if (k.Length != n) k = Enumerable.Repeat(1.0, n).ToArray();
+        if (hover)
+        {
+            mx = double.IsNaN(mx) ? tx : mx + (tx - mx) * (1 - Math.Exp(-dt * 30));
+            if (Math.Abs(tx - mx) > 0.3) busy = true;
+        }
+        double a = 1 - Math.Exp(-dt * 16), total = 0;
+        for (int i = 0; i < n; i++)
+        {
+            double t = 1;
+            if (hover) { double c = Math.Cos(Math.Min(Math.Abs(mx - (i * CELL + CELL / 2.0)) / RAD, 1) * Math.PI / 2); t = 1 + GAIN * c * c; }
+            k[i] += (t - k[i]) * a;
+            if (Math.Abs(t - k[i]) > 0.002) busy = true; else k[i] = t;
+            total += CELL * k[i];
+        }
+        double pos = -(total - n * CELL) / 2;
+        for (int i = 0; i < n; i++)
+        {
+            var tg = (TransformGroup)((Grid)row.Children[i]).RenderTransform;
+            var sc = (ScaleTransform)tg.Children[0]; var tr = (TranslateTransform)tg.Children[1];
+            double w = CELL * k[i];
+            sc.ScaleX = sc.ScaleY = k[i];
+            tr.X = pos + w / 2 - (i * CELL + CELL / 2.0);
+            pos += w;
+        }
+        if (!busy) { CompositionTarget.Rendering -= Frame; rendering = false; }
     }
 
     Grid Cell(Item it)
@@ -279,20 +355,33 @@ class Dock
         var g = new Grid
         {
             Width = CELL, Height = CELL, Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)),
-            RenderTransform = new ScaleTransform(1, 1), RenderTransformOrigin = new Point(0.5, (double)ICON / CELL),
-            ToolTip = it.Name
+            RenderTransform = new TransformGroup { Children = { new ScaleTransform(1, 1), new TranslateTransform(0, 0) } },
+            RenderTransformOrigin = new Point(0.5, (double)ICON / CELL), ToolTip = it.Name
         };
         ToolTipService.SetPlacement(g, System.Windows.Controls.Primitives.PlacementMode.Top);
-        ToolTipService.SetVerticalOffset(g, -32);
+        ToolTipService.SetVerticalOffset(g, -(ICON * GAIN + 12));
+        ToolTipService.SetInitialShowDelay(g, 200);
         UIElement icon;
         if (it.Start)
         {
-            var u = new System.Windows.Controls.Primitives.UniformGrid { Rows = 2, Columns = 2, Margin = new Thickness(13) };
-            for (int i = 0; i < 4; i++) u.Children.Add(new System.Windows.Shapes.Rectangle { Fill = Brushes.White, Margin = new Thickness(1.5), RadiusX = 1.5, RadiusY = 1.5 });
+            var u = new System.Windows.Controls.Primitives.UniformGrid { Rows = 2, Columns = 2, Margin = new Thickness(ICON * 0.27) };
+            for (int i = 0; i < 4; i++) u.Children.Add(new System.Windows.Shapes.Rectangle
+            {
+                Margin = new Thickness(1.1), RadiusX = 1, RadiusY = 1,
+                Fill = new LinearGradientBrush(Color.FromRgb(255, 255, 255), Color.FromRgb(205, 232, 255), 90)
+            });
+            var gloss = new Border
+            {
+                CornerRadius = new CornerRadius(ICON * 0.24), VerticalAlignment = VerticalAlignment.Top, Height = ICON * 0.5,
+                Background = new LinearGradientBrush(Color.FromArgb(95, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 90)
+            };
+            var tile = new Grid();
+            tile.Children.Add(gloss); tile.Children.Add(u);
             icon = new Border
             {
-                Width = ICON, Height = ICON, CornerRadius = new CornerRadius(12), VerticalAlignment = VerticalAlignment.Top,
-                Background = new LinearGradientBrush(Color.FromRgb(96, 205, 255), Color.FromRgb(30, 96, 255), 90), Child = u
+                Width = ICON, Height = ICON, CornerRadius = new CornerRadius(ICON * 0.24), VerticalAlignment = VerticalAlignment.Top,
+                BorderThickness = new Thickness(1), BorderBrush = new LinearGradientBrush(Color.FromArgb(140, 255, 255, 255), Color.FromArgb(20, 255, 255, 255), 90),
+                Background = new LinearGradientBrush(Color.FromRgb(72, 178, 255), Color.FromRgb(12, 64, 214), 60), Child = tile
             };
         }
         else
